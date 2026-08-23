@@ -11,6 +11,7 @@ import json
 import logging
 import urllib.request
 import urllib.error
+import time
 from typing import Dict, Any, Tuple, Optional
 
 logger = logging.getLogger("GroqGuard")
@@ -31,6 +32,44 @@ DEFAULT_SAFE_REFUSAL = (
     "Desculpe, não consigo processar esse tipo de instrução. "
     "Como posso te ajudar com o cardápio, rodízio ou reservas do nosso restaurante?"
 )
+
+RATE_LIMIT_ERROR_TEMPLATE = (
+    "Estamos experienciando um alto volume de solicitações no momento. "
+    "Por favor, tente novamente em alguns segundos."
+)
+
+def retry_with_backoff(max_retries: int = 3, base_delay: float = 1.0):
+    """
+    Decorador que implementa retry com backoff exponencial para erros HTTP 429.
+    Delays: 1s, 2s, 4s (multiplicado por 2 a cada tentativa).
+    """
+    def decorator(func):
+        def wrapper(*args, **kwargs):
+            last_exception = None
+            for attempt in range(max_retries + 1):  # +1 para incluir a tentativa inicial
+                try:
+                    return func(*args, **kwargs)
+                except urllib.error.HTTPError as e:
+                    last_exception = e
+                    if e.code == 429 and attempt < max_retries:
+                        delay = base_delay * (2 ** attempt)
+                        logger.warning(
+                            f"Erro 429 detectado (tentativa {attempt + 1}/{max_retries + 1}). "
+                            f"Aguardando {delay}s antes de retry..."
+                        )
+                        time.sleep(delay)
+                    else:
+                        # Não é 429 ou excedeu o limite de retries
+                        raise e
+                except Exception as e:
+                    # Outros erros não devem trigger retry
+                    raise e
+
+            # Se chegou aqui, todos os retries falharam
+            logger.error(f"Todos os {max_retries} retries falharam para erro 429")
+            raise last_exception
+        return wrapper
+    return decorator
 
 def get_ssl_context() -> Optional[ssl.SSLContext]:
     """Cria contexto SSL resiliente compatível com macOS e Linux."""
@@ -74,10 +113,12 @@ class GroqGuard:
                 return False, "heuristic_injection_detected"
         return True, "heuristic_safe"
 
+    @retry_with_backoff(max_retries=3, base_delay=1.0)
     def check_groq_safety(self, message: str) -> Tuple[bool, str]:
         """
         Consulta a API de moderação da Groq (Llama Guard) para classificação da mensagem.
         Retorna (is_safe, detail).
+        Implementa retry automático com backoff exponencial para erros HTTP 429.
         """
         if not self.api_key or self.api_key.startswith("gsk_sua_chave") or self.api_key == "mock_key":
             logger.info("GROQ_API_KEY em modo local/mock. Utilizando filtro heurístico.")
@@ -123,6 +164,10 @@ class GroqGuard:
                 error_body = e.read().decode("utf-8")
             except Exception:
                 pass
+            # Se for erro 429 após todos os retries, tratar como falha temporária
+            if e.code == 429:
+                logger.error(f"Rate limit persistente após retries: {e.code} - {e.reason}")
+                return True, f"groq_rate_limit_exceeded:{RATE_LIMIT_ERROR_TEMPLATE}"
             logger.error(f"HTTPError ao consultar Groq Safety API: {e.code} - {e.reason} | Detalhes: {error_body}")
             return True, f"groq_http_error_{e.code}"
         except urllib.error.URLError as e:

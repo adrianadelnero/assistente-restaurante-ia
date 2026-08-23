@@ -34,13 +34,14 @@ logging.basicConfig(level=logging.DEBUG if is_debug else logging.INFO, handlers=
 logger = logging.getLogger("RestaurantAssistant")
 
 try:
-    from src.groq_guard import GroqGuard, DEFAULT_SAFE_REFUSAL
+    from src.groq_guard import GroqGuard, DEFAULT_SAFE_REFUSAL, RATE_LIMIT_ERROR_TEMPLATE
     from src.anythingllm_client import AnythingLLMClient
 except ImportError:
-    from groq_guard import GroqGuard, DEFAULT_SAFE_REFUSAL
+    from groq_guard import GroqGuard, DEFAULT_SAFE_REFUSAL, RATE_LIMIT_ERROR_TEMPLATE
     from anythingllm_client import AnythingLLMClient
 
 DEFAULT_WHATSAPP_CONTACT = "(11) 9999-9999"
+DEFAULT_MAX_INPUT_LENGTH = 5000
 
 FALLBACK_NOT_FOUND_TEMPLATE = (
     "Não encontrei essa informação no nosso cardápio ou regras atuais. "
@@ -62,6 +63,12 @@ FALLBACK_SYSTEM_ERROR = (
     "Para atendimento imediato sobre o cardápio ou reservas, entre em contato pelo WhatsApp: {whatsapp}."
 )
 
+INPUT_TOO_LONG_ERROR = (
+    "Sua mensagem excede o limite de {max_length} caracteres permitidos. "
+    "Por favor, divida sua mensagem em partes menores. "
+    "Sua mensagem tem {current_length} caracteres ({excess} caracteres acima do limite)."
+)
+
 # Padrões comuns que indicam ausência de informação nos documentos
 NO_INFO_PATTERNS = [
     r"(?i)n[ãa]o\s+(encontrei|consta|h[áa]|possuo|temos)\s+(informa[çc][ãa]o|dados|detalhes|registro)",
@@ -76,14 +83,33 @@ class RestaurantAssistant:
         self,
         groq_guard: Optional[GroqGuard] = None,
         anythingllm_client: Optional[AnythingLLMClient] = None,
-        whatsapp_contact: Optional[str] = None
+        whatsapp_contact: Optional[str] = None,
+        max_input_length: Optional[int] = None
     ):
         groq_key = os.environ.get("GROQ_API_KEY", "")
         anything_key = os.environ.get("ANYTHINGLLM_API_KEY", "")
-        
+
         self.guard = groq_guard or GroqGuard(api_key=groq_key)
         self.rag_client = anythingllm_client or AnythingLLMClient(api_key=anything_key)
         self.whatsapp = whatsapp_contact or os.environ.get("WHATSAPP_CONTACT", DEFAULT_WHATSAPP_CONTACT)
+
+        # Configuração do limite de entrada com validação
+        try:
+            env_max_length = os.environ.get("MAX_INPUT_LENGTH", "")
+            if env_max_length:
+                self.max_input_length = int(env_max_length)
+                if self.max_input_length <= 0:
+                    logger.warning(f"MAX_INPUT_LENGTH inválido ({env_max_length}), usando padrão {DEFAULT_MAX_INPUT_LENGTH}")
+                    self.max_input_length = DEFAULT_MAX_INPUT_LENGTH
+            else:
+                self.max_input_length = max_input_length or DEFAULT_MAX_INPUT_LENGTH
+        except ValueError:
+            logger.warning(f"MAX_INPUT_LENGTH não é um número válido, usando padrão {DEFAULT_MAX_INPUT_LENGTH}")
+            self.max_input_length = DEFAULT_MAX_INPUT_LENGTH
+
+    def validate_input_length(self, input_text: str) -> bool:
+        """Valida se o texto de entrada está dentro do limite de caracteres permitido."""
+        return len(input_text) <= self.max_input_length
 
     def is_reservation_intent(self, message: str) -> bool:
         """Detecta intenção de reserva de mesa."""
@@ -105,9 +131,10 @@ class RestaurantAssistant:
     def process_message(self, user_message: str) -> Dict[str, Any]:
         """
         Processa a mensagem do cliente de ponta a ponta:
-        1. Validação de segurança e injeção de prompt (GroqGuard)
-        2. Roteamento de intenção de reserva ou busca no RAG (AnythingLLM)
-        3. Aplicação da política estrita de fallback anti-alucinação
+        1. Validação de tamanho de entrada
+        2. Validação de segurança e injeção de prompt (GroqGuard)
+        3. Roteamento de intenção de reserva ou busca no RAG (AnythingLLM)
+        4. Aplicação da política estrita de fallback anti-alucinação
         """
         user_message = (user_message or "").strip()
         if not user_message:
@@ -115,6 +142,22 @@ class RestaurantAssistant:
                 "status": "empty_input",
                 "response": "Olá! Como posso te ajudar hoje com o cardápio, rodízio ou reservas do nosso restaurante?",
                 "blocked": False
+            }
+
+        # ETAPA 0: Validação de tamanho de entrada
+        if not self.validate_input_length(user_message):
+            excess = len(user_message) - self.max_input_length
+            error_msg = INPUT_TOO_LONG_ERROR.format(
+                max_length=self.max_input_length,
+                current_length=len(user_message),
+                excess=excess
+            )
+            logger.warning(f"Entrada rejeitada por exceder limite: {len(user_message)} caracteres (limite: {self.max_input_length})")
+            return {
+                "status": "input_too_long",
+                "response": error_msg,
+                "blocked": True,
+                "detail": f"Input length {len(user_message)} exceeds limit {self.max_input_length}"
             }
 
         # ETAPA 1: Verificação de Segurança e Injeção de Prompt
@@ -125,6 +168,16 @@ class RestaurantAssistant:
                 "status": "blocked_by_security",
                 "response": safety_check["safe_response"] or DEFAULT_SAFE_REFUSAL,
                 "blocked": True,
+                "detail": safety_check["reason"]
+            }
+
+        # Verificar se houve erro de rate limit persistente após retries
+        if "groq_rate_limit_exceeded" in safety_check.get("reason", ""):
+            logger.warning("Rate limit persistente após retries, retornando mensagem amigável")
+            return {
+                "status": "rate_limit_exceeded",
+                "response": RATE_LIMIT_ERROR_TEMPLATE,
+                "blocked": False,
                 "detail": safety_check["reason"]
             }
 

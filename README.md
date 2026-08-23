@@ -111,10 +111,41 @@ python3 src/assistant.py
 
 ---
 
-## 🔬 5. Execução dos Testes Automatizados
+## 🛡️ 5. Regras de Rate Limit e Retry
+
+### Limite de Entrada do Usuário
+- **Máximo de 5000 caracteres**: O assistente rejeita automaticamente qualquer entrada que exceda 5000 caracteres
+- **Feedback claro**: Quando o limite é excedido, o usuário recebe uma mensagem educativa sugerindo dividir a mensagem em partes menores
+- **Validação precoce**: A verificação de tamanho ocorre antes de qualquer processamento, economizando recursos e tempo
+
+### Retry Automático para Erro 429 (Too Many Requests)
+- **Backoff exponencial**: Implementação de retry automático com delays de 1s, 2s e 4s entre tentativas
+- **Máximo de 3 tentativas**: O sistema tenta novamente até 3 vezes antes de falhar definitivamente
+- **Apenas para erro 429**: A lógica de retry é aplicada especificamente para erros HTTP 429 da API Groq
+- **Feedback ao usuário**: Em caso de falha após todos os retries, o usuário recebe mensagem amigável sugerindo tentar novamente após alguns segundos
+- **Monitoramento**: Todas as tentativas de retry são registradas para fins de observabilidade e diagnóstico
+
+### Configuração
+O limite de caracteres pode ser configurado através da variável de ambiente `MAX_INPUT_LENGTH`:
+
+```bash
+export MAX_INPUT_LENGTH=5000  # valor padrão
+```
+
+## 🔬 6. Execução dos Testes Automatizados
 
 Para rodar toda a suite de testes unitários e de injeção de prompt:
 
 ```bash
 python3 run_tests.py
 ```
+
+### Testes para Rate Limit e Retry
+Os testes unitários cobrem:
+- Validação de entrada dentro do limite (≤ 5000 caracteres)
+- Rejeição de entrada que excede o limite (> 5000 caracteres)
+- Caso limite exato (5000 caracteres)
+- Retry bem-sucedido para erro 429
+- Falha graceful após limite de retries
+- Comportamento para outros erros HTTP (não-429)
+- Configuração personalizada de limite
